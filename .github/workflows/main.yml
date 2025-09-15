@@ -1,0 +1,185 @@
+name: Android CI (Carnivore Companion – Debug Bundled)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    env:
+      ZIP_NAME: CarnivoreCompanion.zip   # <-- nome do ZIP que você vai subir
+      APP_DIR: app
+      NODE_VERSION: 18
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Ensure unzip, curl, ImageMagick
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y unzip curl imagemagick
+
+      - name: Unzip project
+        run: |
+          rm -rf "$APP_DIR"
+          mkdir -p "$APP_DIR"
+          if [ ! -f "$ZIP_NAME" ]; then
+            echo "ERRO: $ZIP_NAME não encontrado na raiz do repo."
+            exit 1
+          fi
+          unzip -q "$ZIP_NAME" -d "$APP_DIR"
+          # Se o ZIP vier com uma pasta única interna (ex.: CarnivoreCompanion/...), achata para $APP_DIR/
+          INNER=$(ls -1 "$APP_DIR" | head -n 1)
+          if [ -d "$APP_DIR/$INNER" ] && [ -f "$APP_DIR/$INNER/package.json" ]; then
+            shopt -s dotglob
+            mv "$APP_DIR/$INNER"/* "$APP_DIR"/
+            rmdir "$APP_DIR/$INNER"
+            shopt -u dotglob
+          fi
+
+      - name: Sanity check (package.json + app.json)
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          test -f package.json || (echo "ERRO: package.json não encontrado." && exit 1)
+          test -f app.json || (echo "ERRO: app.json não encontrado." && exit 1)
+          echo "OK: Estrutura mínima encontrada."
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+          cache-dependency-path: ${{ env.APP_DIR }}/package.json
+
+      # 1) Remover react-native-reanimated no CI (caso exista no ZIP)
+      - name: Remove react-native-reanimated from package.json
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          node -e "let fs=require('fs'),p=require('./package.json'),chg=false; if(p.dependencies&&p.dependencies['react-native-reanimated']){delete p.dependencies['react-native-reanimated']; chg=true;} if(p.devDependencies&&p.devDependencies['react-native-reanimated']){delete p.devDependencies['react-native-reanimated']; chg=true;} if(chg) fs.writeFileSync('package.json', JSON.stringify(p,null,2)); console.log(chg?'Removido reanimated.':'reanimated não estava no package.json.');"
+
+      - name: Install JS deps
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          npm i
+          # não usar 'expo install' para não reinstalar reanimated automaticamente
+
+      # 2) Remover plugin de config do Reanimated do app.json (se existir)
+      - name: Remove reanimated config plugin from app.json
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          node -e "const fs=require('fs'); const f='app.json'; const j=JSON.parse(fs.readFileSync(f,'utf8')); if(j.expo&&Array.isArray(j.expo.plugins)){ j.expo.plugins=j.expo.plugins.filter(x=>{ if(typeof x==='string') return !x.includes('react-native-reanimated/plugin'); if(Array.isArray(x)) return !(x[0]&&typeof x[0]==='string'&&x[0].includes('react-native-reanimated/plugin')); return true;});} fs.writeFileSync(f, JSON.stringify(j,null,2)); console.log('Plugins ajustados.');"
+
+      # 3) Garantir expo.android.package (coerente com o ZIP CarnivoreCompanion)
+      - name: Ensure expo.android.package in app.json
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          node -e "const fs=require('fs'); const f='app.json'; const j=JSON.parse(fs.readFileSync(f,'utf8')); j.expo=j.expo||{}; j.expo.android=j.expo.android||{}; if(!j.expo.android.package){ j.expo.android.package='com.samuel.carnivorecompanion'; } fs.writeFileSync(f, JSON.stringify(j,null,2)); console.log('android.package =', j.expo.android.package);"
+
+      # 4) Babel mínimo: sem plugins
+      - name: Write minimal babel.config.js
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          cat > babel.config.js <<'JS'
+          module.exports = function(api) {
+            api.cache(true);
+            return { presets: ['babel-preset-expo'], plugins: [] };
+          };
+          JS
+
+      # 5) PNGs válidos (caso o ZIP tenha sido modificado, garante imagens válidas)
+      - name: Generate valid PNG assets (icon, adaptive-icon, splash)
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          mkdir -p assets
+          convert -size 1024x1024 canvas:"#0a0c14" assets/icon.png
+          convert -size 1024x1024 canvas:"#0a0c14" assets/adaptive-icon.png
+          convert -size 2000x2000 canvas:"#0a0c14" assets/splash.png
+          echo "PNG assets gerados."
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      # 6) Definir caminhos do SDK Android
+      - name: Define Android env paths
+        run: |
+          echo "ANDROID_SDK_ROOT=$RUNNER_TEMP/android-sdk" >> $GITHUB_ENV
+          echo "ANDROID_HOME=$RUNNER_TEMP/android-sdk" >> $GITHUB_ENV
+
+      - name: Install Android SDK (cmdline-tools + platforms + build-tools)
+        run: |
+          mkdir -p "$ANDROID_SDK_ROOT/cmdline-tools"
+          curl -sLo cmdline-tools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+          unzip -q cmdline-tools.zip -d "$ANDROID_SDK_ROOT/cmdline-tools"
+          mv "$ANDROID_SDK_ROOT/cmdline-tools/cmdline-tools" "$ANDROID_SDK_ROOT/cmdline-tools/latest"
+          SDKMAN="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMAN" --sdk_root="$ANDROID_SDK_ROOT" --licenses
+          if ! yes | "$SDKMAN" --sdk_root="$ANDROID_SDK_ROOT" "platforms;android-34" ; then
+            yes | "$SDKMAN" --sdk_root="$ANDROID_SDK_ROOT" "platforms;android-33"
+          fi
+          yes | "$SDKMAN" --sdk_root="$ANDROID_SDK_ROOT" "platform-tools"
+          yes | "$SDKMAN" --sdk_root="$ANDROID_SDK_ROOT" "build-tools;34.0.2" || \
+          yes | "$SDKMAN" --sdk_root="$ANDROID_SDK_ROOT" "build-tools;34.0.0" || \
+          yes | "$SDKMAN" --sdk_root="$ANDROID_SDK_ROOT" "build-tools;33.0.2"
+
+      # 7) Expo prebuild para gerar android/ (CI=1)
+      - name: Expo prebuild (gera android/)
+        working-directory: ${{ env.APP_DIR }}
+        env:
+          CI: "1"
+          EXPO_NO_TELEMETRY: "1"
+        run: |
+          npx expo prebuild -p android --no-install
+
+      # 8) Patches de Gradle: bundle em Debug + packagingOptions + memória
+      - name: Patch Gradle for debug bundle and packaging
+        working-directory: ${{ env.APP_DIR }}/android
+        run: |
+          # A) gradle.properties: memória e flags básicas
+          grep -q '^org.gradle.jvmargs' gradle.properties || echo "org.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8" >> gradle.properties
+          grep -q '^android.useAndroidX=true' gradle.properties || echo "android.useAndroidX=true" >> gradle.properties
+          grep -q '^android.enableJetifier=true' gradle.properties || echo "android.enableJetifier=true" >> gradle.properties
+
+          APP_BLD=app/build.gradle
+
+          # B) bundle JS embutido também em Debug
+          if grep -q "project.ext.react" "$APP_BLD"; then
+            sed -i '0,/project.ext.react[[:space:]]*=[[:space:]]*\[/s//project.ext.react = [\n    bundleInDebug: true,/' "$APP_BLD" || true
+          else
+            sed -i '1i\project.ext.react = [\n    bundleInDebug: true,\n]\n' "$APP_BLD" || true
+          fi
+
+          # C) packagingOptions para evitar duplicatas META-INF
+          if ! grep -q "packagingOptions" "$APP_BLD"; then
+            sed -i '/android[[:space:]]*{/a\    packagingOptions {\n        resources {\n            excludes += ["META-INF/LICENSE*", "META-INF/AL2.0", "META-INF/LGPL2.1", "META-INF/DEPENDENCIES"]\n        }\n    }' "$APP_BLD" || true
+          fi
+
+      - name: Make Gradle wrapper executable
+        working-directory: ${{ env.APP_DIR }}/android
+        run: chmod +x ./gradlew
+
+      # 9) Build **Debug com bundle embutido** (nada de Metro/localhost)
+      - name: Build Debug APK (bundled)
+        working-directory: ${{ env.APP_DIR }}/android
+        env:
+          GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8"
+          ANDROID_SDK_ROOT: ${{ env.ANDROID_SDK_ROOT }}
+          ANDROID_HOME: ${{ env.ANDROID_HOME }}
+        run: |
+          ./gradlew :app:assembleDebug --no-daemon --stacktrace --info --warning-mode all
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CarnivoreCompanion-debug-bundled
+          path: ${{ env.APP_DIR }}/android/app/build/outputs/apk/debug/app-debug.apk
